@@ -1,0 +1,402 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>TensorFlow.js Transformer - Simple Pattern Demo</title>
+    <script src="https://cdn.jsdelivr.net/npm/@tensorflow/tfjs@latest"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@tensorflow/tfjs-backend-webgpu/dist/tf-backend-webgpu.js"></script>
+    <style>
+        body {
+            font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif;
+            max-width: 800px;
+            margin: 50px auto;
+            padding: 20px;
+            background: #f5f5f5;
+        }
+        .container {
+            background: white;
+            padding: 30px;
+            border-radius: 10px;
+            box-shadow: 0 2px 10px rgba(0,0,0,0.1);
+        }
+        h1 {
+            color: #333;
+            border-bottom: 3px solid #4CAF50;
+            padding-bottom: 10px;
+        }
+        .info {
+            background: #e3f2fd;
+            padding: 15px;
+            border-radius: 5px;
+            margin: 20px 0;
+        }
+        button {
+            background: #4CAF50;
+            color: white;
+            border: none;
+            padding: 12px 30px;
+            font-size: 16px;
+            border-radius: 5px;
+            cursor: pointer;
+            margin: 10px 5px;
+        }
+        button:hover {
+            background: #45a049;
+        }
+        button:disabled {
+            background: #ccc;
+            cursor: not-allowed;
+        }
+        .status {
+            margin: 20px 0;
+            padding: 15px;
+            background: #fff3cd;
+            border-radius: 5px;
+            font-weight: bold;
+        }
+        .results {
+            margin: 20px 0;
+        }
+        .test-case {
+            padding: 10px;
+            margin: 5px 0;
+            background: #f8f9fa;
+            border-left: 4px solid #4CAF50;
+        }
+        .error { border-left-color: #f44336; }
+        code {
+            background: #e0e0e0;
+            padding: 2px 6px;
+            border-radius: 3px;
+            font-family: 'Courier New', monospace;
+        }
+    </style>
+</head>
+<body>
+    <div class="container">
+        <h1>🤖 Transformer Pattern Completion Demo</h1>
+
+        <div class="info">
+            <h3>Task: Learn Arithmetic Sequences</h3>
+            <p>The transformer learns to predict the next number in sequences with varying step sizes:</p>
+            <p><code>[1, 2, 3, ?]</code> → <strong>4</strong> (step=1)</p>
+            <p><code>[0, 2, 4, ?]</code> → <strong>6</strong> (step=2)</p>
+            <p><code>[5, 10, 15, ?]</code> → <strong>20</strong> (step=5)</p>
+            <p><strong>Model:</strong> 1-layer transformer with 2 attention heads, 16-dim embeddings (~2-3K params)</p>
+        </div>
+
+        <button id="trainBtn" onclick="trainModel()">🚀 Start Training</button>
+
+        <div id="status" class="status" style="display:none;"></div>
+
+        <div id="results" class="results" style="display:none;">
+            <h3>📊 Test Results</h3>
+            <div id="testCases"></div>
+        </div>
+    </div>
+
+    <script>
+        // ===========================
+        // HYPERPARAMETERS
+        // ===========================
+        const SEQ_LENGTH = 3;  // Input sequence length
+        const EMBED_DIM = 16;
+        const NUM_HEADS = 2;
+        const FFN_DIM = 32;
+        const EPOCHS = 100;
+        const BATCH_SIZE = 16;
+        const LEARNING_RATE = 0.01;
+
+        // ===========================
+        // DATA GENERATION
+        // ===========================
+        function generateTrainingData(numSamples = 200) {
+            const inputs = [];
+            const targets = [];
+
+            for (let i = 0; i < numSamples; i++) {
+                const start = Math.floor(Math.random() * 20);  // Random start 0-20
+                const step = Math.floor(Math.random() * 5) + 1;  // Random step 1-5
+                const sequence = [start, start + step, start + 2*step];
+                const target = start + 3*step;
+
+                inputs.push(sequence);
+                targets.push([target]);
+            }
+
+            return {
+                inputs: tf.tensor2d(inputs),
+                targets: tf.tensor2d(targets)
+            };
+        }
+
+        // ===========================
+        // SIMPLIFIED ATTENTION (using Dense layers)
+        // ===========================
+        class SimpleAttention extends tf.layers.Layer {
+            constructor(config) {
+                super(config);
+                this.embedDim = config.embedDim;
+                this.numHeads = config.numHeads;
+                this.headDim = this.embedDim / this.numHeads;
+            }
+
+            build(inputShape) {
+                // Use Dense layers instead of raw weights for proper gradient handling
+                this.denseQ = tf.layers.dense({
+                    units: this.embedDim,
+                    useBias: false,
+                    name: 'query'
+                });
+                this.denseK = tf.layers.dense({
+                    units: this.embedDim,
+                    useBias: false,
+                    name: 'key'
+                });
+                this.denseV = tf.layers.dense({
+                    units: this.embedDim,
+                    useBias: false,
+                    name: 'value'
+                });
+                this.denseO = tf.layers.dense({
+                    units: this.embedDim,
+                    useBias: false,
+                    name: 'output'
+                });
+
+                super.build(inputShape);
+            }
+
+            call(inputs) {
+                return tf.tidy(() => {
+                    const x = inputs[0];
+                    const batchSize = x.shape[0];
+                    const seqLen = x.shape[1];
+
+                    // Project to Q, K, V using Dense layers
+                    const q = this.denseQ.apply(x);
+                    const k = this.denseK.apply(x);
+                    const v = this.denseV.apply(x);
+
+                    // Reshape for multi-head attention
+                    // [batch, seq, embed] -> [batch, seq, heads, head_dim] -> [batch, heads, seq, head_dim]
+                    const qReshaped = tf.transpose(
+                        tf.reshape(q, [batchSize, seqLen, this.numHeads, this.headDim]),
+                        [0, 2, 1, 3]
+                    );
+                    const kReshaped = tf.transpose(
+                        tf.reshape(k, [batchSize, seqLen, this.numHeads, this.headDim]),
+                        [0, 2, 1, 3]
+                    );
+                    const vReshaped = tf.transpose(
+                        tf.reshape(v, [batchSize, seqLen, this.numHeads, this.headDim]),
+                        [0, 2, 1, 3]
+                    );
+
+                    // Scaled dot-product attention
+                    // scores = (Q @ K^T) / sqrt(d_k)
+                    const scores = tf.div(
+                        tf.matMul(qReshaped, kReshaped, false, true),
+                        Math.sqrt(this.headDim)
+                    );
+                    const attnWeights = tf.softmax(scores, -1);
+                    const attnOutput = tf.matMul(attnWeights, vReshaped);
+
+                    // Reshape back: [batch, heads, seq, head_dim] -> [batch, seq, embed]
+                    const attnConcat = tf.reshape(
+                        tf.transpose(attnOutput, [0, 2, 1, 3]),
+                        [batchSize, seqLen, this.embedDim]
+                    );
+
+                    // Output projection
+                    return this.denseO.apply(attnConcat);
+                });
+            }
+
+            getConfig() {
+                return {
+                    embedDim: this.embedDim,
+                    numHeads: this.numHeads
+                };
+            }
+
+            static get className() {
+                return 'SimpleAttention';
+            }
+        }
+        tf.serialization.registerClass(SimpleAttention);
+
+        // ===========================
+        // TRANSFORMER BLOCK
+        // ===========================
+        function createTransformer() {
+            const input = tf.input({shape: [SEQ_LENGTH]});
+
+            // Reshape input to [batch, seq, 1] for embedding
+            let x = tf.layers.reshape({targetShape: [SEQ_LENGTH, 1]}).apply(input);
+
+            // Embedding layer - project each position to EMBED_DIM
+            x = tf.layers.dense({
+                units: EMBED_DIM,
+                activation: 'linear',
+                name: 'embedding'
+            }).apply(x);
+
+            // Add positional encoding (learnable)
+            const posInput = tf.layers.reshape({targetShape: [SEQ_LENGTH, 1]}).apply(input);
+            const posEncoding = tf.layers.dense({
+                units: EMBED_DIM,
+                activation: 'linear',
+                name: 'pos_encoding'
+            }).apply(posInput);
+            x = tf.layers.add().apply([x, posEncoding]);
+
+            // Attention block
+            const attention = new SimpleAttention({embedDim: EMBED_DIM, numHeads: NUM_HEADS});
+            let attnOut = attention.apply(x);
+
+            // Residual + LayerNorm
+            x = tf.layers.add().apply([x, attnOut]);
+            x = tf.layers.layerNormalization().apply(x);
+
+            // Feed-forward network
+            let ff = tf.layers.dense({units: FFN_DIM, activation: 'relu'}).apply(x);
+            ff = tf.layers.dense({units: EMBED_DIM}).apply(ff);
+
+            // Residual + LayerNorm
+            x = tf.layers.add().apply([x, ff]);
+            x = tf.layers.layerNormalization().apply(x);
+
+            // Global average pooling
+            x = tf.layers.globalAveragePooling1d().apply(x);
+
+            // Output layer
+            const output = tf.layers.dense({units: 1, name: 'output'}).apply(x);
+
+            const model = tf.model({inputs: input, outputs: output});
+            return model;
+        }
+
+        // ===========================
+        // TRAINING
+        // ===========================
+        let model;
+
+        async function trainModel() {
+            const btn = document.getElementById('trainBtn');
+            const statusDiv = document.getElementById('status');
+            const resultsDiv = document.getElementById('results');
+
+            btn.disabled = true;
+            statusDiv.style.display = 'block';
+            statusDiv.textContent = '⚙️ Initializing WebGPU backend...';
+            resultsDiv.style.display = 'none';
+
+            // Try to use WebGPU backend for better performance
+            try {
+                await tf.setBackend('webgpu');
+                await tf.ready();
+                statusDiv.textContent = `✅ Using WebGPU backend | ⏳ Initializing model...`;
+            } catch (e) {
+                console.log('WebGPU not available, falling back to WebGL:', e);
+                await tf.setBackend('webgl');
+                await tf.ready();
+                statusDiv.textContent = `⚠️ Using WebGL backend | ⏳ Initializing model...`;
+            }
+
+            // Create model
+            model = createTransformer();
+            model.compile({
+                optimizer: tf.train.adam(LEARNING_RATE),
+                loss: 'meanSquaredError',
+                metrics: ['mae']
+            });
+
+            console.log('Model created');
+            model.summary();
+
+            // Generate data
+            statusDiv.textContent = '📊 Generating training data...';
+            await tf.nextFrame();
+
+            const {inputs, targets} = generateTrainingData(200);
+
+            // Train
+            statusDiv.textContent = '🎯 Training model...';
+
+            await model.fit(inputs, targets, {
+                epochs: EPOCHS,
+                batchSize: BATCH_SIZE,
+                shuffle: true,
+                callbacks: {
+                    onEpochEnd: async (epoch, logs) => {
+                        if (epoch % 10 === 0) {
+                            statusDiv.textContent =
+                                `🎯 Epoch ${epoch + 1}/${EPOCHS} - Loss: ${logs.loss.toFixed(4)} - MAE: ${logs.mae.toFixed(4)}`;
+                            await tf.nextFrame();
+                        }
+                    }
+                }
+            });
+
+            // Clean up training data
+            inputs.dispose();
+            targets.dispose();
+
+            statusDiv.textContent = '✅ Training complete! Running tests...';
+
+            // Test the model
+            await testModel();
+
+            btn.disabled = false;
+            statusDiv.textContent = '✅ Done! Model ready for inference.';
+        }
+
+        // ===========================
+        // TESTING
+        // ===========================
+        async function testModel() {
+            const testCases = [
+                {seq: [5, 6, 7], expected: 8, desc: "step=1"},      // +1
+                {seq: [0, 2, 4], expected: 6, desc: "step=2"},      // +2
+                {seq: [10, 13, 16], expected: 19, desc: "step=3"},  // +3
+                {seq: [3, 7, 11], expected: 15, desc: "step=4"},    // +4
+                {seq: [1, 6, 11], expected: 16, desc: "step=5"}     // +5
+            ];
+
+            const resultsDiv = document.getElementById('results');
+            const testCasesDiv = document.getElementById('testCases');
+            testCasesDiv.innerHTML = '';
+            resultsDiv.style.display = 'block';
+
+            for (const testCase of testCases) {
+                const input = tf.tensor2d([testCase.seq]);
+                const prediction = model.predict(input);
+                const predValue = (await prediction.data())[0];
+                const expected = testCase.expected;
+                const error = Math.abs(predValue - expected);
+                const success = error < 1.0;  // Slightly more lenient for varied steps
+
+                const div = document.createElement('div');
+                div.className = `test-case ${success ? '' : 'error'}`;
+                div.innerHTML = `
+                    <code>[${testCase.seq.join(', ')}]</code> (${testCase.desc}) →
+                    <strong>Predicted:</strong> ${predValue.toFixed(2)} |
+                    <strong>Expected:</strong> ${expected} |
+                    <strong>${success ? '✅' : '❌'}</strong>
+                `;
+                testCasesDiv.appendChild(div);
+
+                input.dispose();
+                prediction.dispose();
+            }
+        }
+
+        // Display TF.js version on load
+        window.addEventListener('load', () => {
+            console.log('TensorFlow.js version:', tf.version.tfjs);
+        });
+    </script>
+</body>
+</html>
